@@ -23,6 +23,7 @@ from kotoba_benchmark.report import (
     write_translate_summary,
 )
 from kotoba_benchmark.stages.align import align_dataset
+from kotoba_benchmark.stages.correct import correct_transcripts_dataset
 from kotoba_benchmark.stages.score import score_dataset
 from kotoba_benchmark.stages.transcribe import transcribe_dataset
 from kotoba_benchmark.stages.translate._runner import (
@@ -95,6 +96,33 @@ def _stage_cache_path(output_dir: Path, stage: str, tag: str) -> Path:
     return output_dir / f"_stage_cache__{stage}__{tag}"
 
 
+def _correction_suffix(config: Config) -> str:
+    if not config.transcript_correction.enabled:
+        return ""
+    version = config.transcript_correction.version or "latest"
+    apply_to = config.transcript_correction.apply_to
+    token = re.sub(r"[^A-Za-z0-9_]+", "_", f"{version}_{apply_to}").strip("_")
+    return f"_corrected_{token}"
+
+
+def _score_suffix(config: Config) -> str:
+    suffix = _correction_suffix(config)
+    if config.blaser2.enabled:
+        model = re.sub(r"[^A-Za-z0-9_]+", "_", config.blaser2.model).strip("_")
+        row_token = "row" if config.blaser2.score_row else "chunk"
+        suffix = f"{suffix}_blaser2_{model}_{row_token}"
+    if config.blaser2_speech.enabled:
+        model = re.sub(r"[^A-Za-z0-9_]+", "_", config.blaser2_speech.model).strip("_")
+        maxsec = re.sub(
+            r"[^A-Za-z0-9_]+",
+            "_",
+            str(config.blaser2_speech.max_segment_seconds),
+        ).strip("_")
+        suffix = f"{suffix}_blaser2speech_{model}_maxsec_{maxsec}"
+    if not config.evaluate.enabled:
+        suffix = f"{suffix}_no_llm"
+    return suffix
+
 def _load_stage_cache(path: Path) -> ds.Dataset | None:
     if path.is_dir():
         try:
@@ -159,6 +187,24 @@ async def evaluate_async(config: Config) -> Result:
         logger.info("[2/4] transcribe: using cached %s", transcribe_cache.name)
         dataset = cached
 
+    if config.transcript_correction.enabled:
+        correct_cache = _stage_cache_path(
+            output_dir,
+            f"correct{_correction_suffix(config)}",
+            tag,
+        )
+        cached = _load_stage_cache(correct_cache)
+        if cached is None:
+            logger.info("[2.5/4] transcript correction: running")
+            dataset = correct_transcripts_dataset(
+                dataset=dataset,
+                config=config,
+            )
+            _save_stage_cache(dataset, correct_cache)
+        else:
+            logger.info("[2.5/4] transcript correction: using cached %s", correct_cache.name)
+            dataset = cached
+
     if not _runs(config.stop_after, "align"):
         logger.info("stop_after=transcribe: skipping align/score (no summary written)")
         return Result(
@@ -171,7 +217,7 @@ async def evaluate_async(config: Config) -> Result:
         )
 
     # --- stage 3: align ---
-    align_cache = _stage_cache_path(output_dir, "align", tag)
+    align_cache = _stage_cache_path(output_dir, f"align{_correction_suffix(config)}", tag)
     cached = _load_stage_cache(align_cache)
     if cached is None:
         logger.info("[3/4] align: running")
@@ -193,7 +239,7 @@ async def evaluate_async(config: Config) -> Result:
         )
 
     # --- stage 4: score ---
-    score_cache = _stage_cache_path(output_dir, "score", tag)
+    score_cache = _stage_cache_path(output_dir, f"score{_score_suffix(config)}", tag)
     cached = _load_stage_cache(score_cache)
     if cached is None:
         logger.info("[4/4] score: running")
@@ -227,11 +273,15 @@ def re_render_summary(output_dir: str | Path) -> dict[str, Path]:
     Useful when the partner wants an updated HTML without re-running the pipeline.
     """
     output_dir = Path(output_dir).expanduser().resolve()
-    score_caches = sorted(output_dir.glob("_stage_cache__score__*"))
+    score_caches = sorted(
+        output_dir.glob("_stage_cache__score*__*"),
+        key=lambda p: p.stat().st_mtime,
+    )
     if not score_caches:
         raise FileNotFoundError(f"No score-stage cache found under {output_dir}")
     cache = score_caches[-1]
-    tag_with_pair = cache.name[len("_stage_cache__score__"):]
+    stage_and_tag = cache.name[len("_stage_cache__"):]
+    stage_name, tag_with_pair = stage_and_tag.split("__", 1)
     source_lang, target_lang = tag_with_pair.rsplit("__", 1)[1].split("2", 1)
     dataset = ds.load_from_disk(str(cache))
     base_tag = tag_with_pair.rsplit("__", 1)[0]
@@ -242,6 +292,7 @@ def re_render_summary(output_dir: str | Path) -> dict[str, Path]:
         target_lang=target_lang,
         output_dir=output_dir,
         translate={"backend": "kotoba-sdk", "label": base_tag},  # type: ignore[arg-type]
+        transcript_correction=_infer_correction_config_from_stage(stage_name),  # type: ignore[arg-type]
     )
     return write_summary(dataset=dataset, config=config, output_dir=output_dir)
 

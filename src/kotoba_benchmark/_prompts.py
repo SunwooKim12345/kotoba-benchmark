@@ -18,7 +18,7 @@ def _version_key(stem: str) -> tuple[int, int] | None:
 
 
 def _prompt_dir(kind: str) -> Path:
-    """Return the on-disk directory holding vendored prompts of `kind` (`align` or `evaluate`)."""
+    """Return the on-disk directory holding vendored prompts of `kind`."""
     pkg_dir = resources.files("kotoba_benchmark.prompts") / kind
     return Path(str(pkg_dir))
 
@@ -39,8 +39,8 @@ def find_prompt(
     When `version` is given (e.g. `"v1.2"` or `"1.2"`), select that exact version,
     pair-specific first then pair-agnostic. Raises `FileNotFoundError` if no match.
     """
-    if kind not in {"align", "evaluate"}:
-        raise ValueError(f"kind must be 'align' or 'evaluate', got {kind!r}")
+    if kind not in {"align", "correct", "evaluate"}:
+        raise ValueError(f"kind must be 'align', 'correct', or 'evaluate', got {kind!r}")
 
     prompt_dir = _prompt_dir(kind)
     candidates = sorted(prompt_dir.glob("*.toml"))

@@ -93,10 +93,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print()
     print("Scores:")
     metrics = result.summary["metrics"]
-    print(f"  row_accuracy_mean: {metrics['row_accuracy_mean']}")
-    print(f"  row_fluency_mean: {metrics['row_fluency_mean']}")
-    print(f"  row_conciseness_mean: {metrics['row_conciseness_mean']}")
-    print(f"  median_latency_chunk_s: {metrics['median_latency_chunk']}")
+    printed = False
+    for key in (
+        "row_accuracy_mean",
+        "row_fluency_mean",
+        "row_conciseness_mean",
+        "blaser2_qe_chunk_mean",
+        "blaser2_qe_row_mean",
+        "blaser2_speech_qe_chunk_mean",
+        "median_latency_chunk",
+        "median_first_chunk_latency_translate",
+    ):
+        value = metrics.get(key)
+        if value is None:
+            continue
+        label = f"{key}_s" if key.startswith("median_") else key
+        print(f"  {label}: {value}")
+        printed = True
+    if not printed:
+        print("  no score metrics available")
     return 0
 
 
@@ -136,6 +151,35 @@ def _cmd_show_prompts(args: argparse.Namespace) -> int:
     align = find_prompt("align", **pair_args, version=args.version)
     evaluate = find_prompt("evaluate", **pair_args, version=args.version)
     print(json.dumps({"align": str(align), "evaluate": str(evaluate)}, indent=2))
+    return 0
+
+
+def _cmd_score_speech_blaser(args: argparse.Namespace) -> int:
+    from kotoba_benchmark.stages.blaser2_speech import score_speech_blaser
+
+    result = score_speech_blaser(
+        source_audio_dir=args.source_audio_dir,
+        target_audio_dir=args.target_audio_dir,
+        output_dir=args.output_dir,
+        source_lang=args.source_lang,
+        target_lang=args.target_lang,
+        model_name=args.model,
+        batch_size=args.batch_size,
+        device=args.device,
+        show_progress=args.progress,
+    )
+    metrics = result["summary"]["metrics"]
+
+    print()
+    print(f"Output dir: {args.output_dir}")
+    print("Summary:")
+    for key, path in result["paths"].items():
+        print(f"  {key}: {path}")
+    print()
+    print("Scores:")
+    print(f"  n_total: {metrics['n_total']}")
+    print(f"  n_scored: {metrics['n_scored']}")
+    print(f"  blaser2_speech_qe_mean: {metrics['blaser2_speech_qe_mean']}")
     return 0
 
 
@@ -189,6 +233,26 @@ def main(argv: list[str] | None = None) -> int:
     p_prompts.add_argument("--target-lang", required=True)
     p_prompts.add_argument("--version", default=None)
     p_prompts.set_defaults(func=_cmd_show_prompts)
+
+    p_speech_blaser = sub.add_parser(
+        "score-speech-blaser",
+        help="Score existing source/target audio files with BLASER 2.0 speech QE",
+    )
+    p_speech_blaser.add_argument("--source-audio-dir", required=True)
+    p_speech_blaser.add_argument("--target-audio-dir", required=True)
+    p_speech_blaser.add_argument("--output-dir", required=True)
+    p_speech_blaser.add_argument("--source-lang", required=True)
+    p_speech_blaser.add_argument("--target-lang", required=True)
+    p_speech_blaser.add_argument("--model", default="blaser_2_0_qe")
+    p_speech_blaser.add_argument("--batch-size", type=int, default=8)
+    p_speech_blaser.add_argument("--device", default=None)
+    p_speech_blaser.add_argument(
+        "--progress",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Show progress bars.",
+    )
+    p_speech_blaser.set_defaults(func=_cmd_score_speech_blaser)
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)

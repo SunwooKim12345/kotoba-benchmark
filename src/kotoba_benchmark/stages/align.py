@@ -11,6 +11,7 @@ import datasets as ds
 from kotoba_benchmark._prompts import find_prompt
 from kotoba_benchmark._vendored._align_manager import TextAlignmentManager
 from kotoba_benchmark.config import Config
+from kotoba_benchmark.stages.correct import timestamp_column_for_pipeline
 
 
 def _require_llm_api_key(model: str, *, stage: str) -> None:
@@ -60,8 +61,8 @@ def align_dataset(
 
     _require_llm_api_key(config.align.model, stage="align")
 
-    source_col = f"timestamps_{config.source_lang}"
-    target_col = f"timestamps_{config.target_lang}"
+    source_col = timestamp_column_for_pipeline(dataset, config, config.source_lang)
+    target_col = timestamp_column_for_pipeline(dataset, config, config.target_lang)
     for col in (source_col, target_col):
         if col not in dataset.column_names:
             raise KeyError(f"align stage: dataset missing column {col!r}")

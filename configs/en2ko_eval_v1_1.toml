@@ -1,0 +1,26 @@
+wav_dir = "./upload/audio"
+source_lang = "en"
+target_lang = "ko"
+output_dir = "./out/en2ko_eval_v1_1"
+
+[translate]
+backend = "kotoba-sdk"
+# url = "wss://<your-endpoint>/v1/realtime_voice"
+max_concurrency = 4
+max_retries = 3
+label = "en2ko"
+
+[transcribe]
+model = "gemini-2.5-flash"
+max_workers = 4
+
+[align]
+model = "gemini-2.5-flash"
+version = "v1.0"
+max_workers = 4
+
+[evaluate]
+enabled = true
+model = "gemini-2.5-flash"
+version = "v1.1"
+max_workers = 4

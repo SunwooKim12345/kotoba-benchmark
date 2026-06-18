@@ -6,6 +6,7 @@ Read in this order if you're new:
 |---|---|
 | [`quickstart.md`](quickstart.md) | Install → configure → run your first eval. The fastest path from `pip install` to a translated-audio + scored-clips HTML report. |
 | [`config-reference.md`](config-reference.md) | Every field of the run config (TOML or Python), what it does, and its default. Use this to look up a flag. |
+| [`en2ko-experiments.md`](en2ko-experiments.md) | En2Ko configs and commands for transcript correction, evaluation v1.1, and BLASER 2.0 text/speech QE. |
 | [`metrics.md`](metrics.md) | What each number in the summary means — accuracy / fluency / conciseness scoring, translation-delay latency, coverage diagnostics. |
 | [`extending.md`](extending.md) | Plug in a non-Kotoba STS backend (OpenAI Realtime, in-house servers, etc.) by implementing the `TranslateBackend` protocol. |
 

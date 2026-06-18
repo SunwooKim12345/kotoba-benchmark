@@ -59,6 +59,11 @@ Any extra key under `[translate]` is forwarded as a kwarg to the chosen backend'
 
 ## Examples
 
+- [`en2ko_correction_v1_0.toml`](en2ko_correction_v1_0.toml) - En2Ko transcript correction v1.0 followed by alignment and LLM evaluation v1.0.
+- [`en2ko_eval_v1_1.toml`](en2ko_eval_v1_1.toml) - En2Ko LLM evaluation using the updated v1.1 prompt.
+- [`en2ko_blaser2_text.toml`](en2ko_blaser2_text.toml) - Reference-free BLASER 2.0 QE over aligned text chunks.
+- [`en2ko_blaser2_speech.toml`](en2ko_blaser2_speech.toml) - Reference-free BLASER 2.0 QE over timestamp-aligned source and target audio.
+
 - [`en2ja_smoke.toml`](en2ja_smoke.toml) — minimal partner smoke test on the bundled English clip; targets a Kotoba S2ST endpoint.
 - [`partner_staging.toml.example`](partner_staging.toml.example) — partner template with placeholders for the Kotoba backend.
 - [`openai_realtime_en2ja.toml`](openai_realtime_en2ja.toml) — evaluate OpenAI's Realtime Translation API end-to-end through the same pipeline.

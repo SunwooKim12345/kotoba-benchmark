@@ -51,6 +51,24 @@ Gemini source + target transcription with structured timestamps.
 | `max_retries` | `3` | Per-row retries with exponential backoff. |
 | `max_workers` | `32` | Parallel API calls (ThreadPoolExecutor). |
 
+## `[transcript_correction]`
+
+Optional LLM post-processing after transcription and before alignment. When enabled,
+the pipeline keeps the original `timestamps_<lang>` columns and adds
+`corrected_timestamps_<lang>` plus `transcript_corrections_<lang>`. Downstream
+alignment/scoring uses the corrected timestamp columns.
+
+| Field | Default | Purpose |
+|---|---|---|
+| `enabled` | `false` | Enable post-transcription correction. |
+| `model` | `"gemini-2.5-flash"` | LLM used for correction. Same model dispatch as align/evaluate. |
+| `version` | `None` | Pin a correction prompt version, e.g. `"v1.0"`. |
+| `apply_to` | `"both"` | One of `"source"`, `"target"`, `"both"`. |
+| `temperature` | `0.0` | Sampling temperature for conservative correction. |
+| `max_workers` | `8` | Parallel correction calls. |
+| `max_retries` | `2` | Per row/language retries. |
+| `request_timeout_seconds` | `120` | Per-request timeout. |
+
 ## `[align]`
 
 LLM segment alignment.
@@ -71,6 +89,7 @@ LLM per-chunk scoring (accuracy / fluency / conciseness as 0/1).
 
 | Field | Default | Purpose |
 |---|---|---|
+| `enabled` | `true` | Enable the LLM accuracy / fluency / conciseness judge. Disable it for BLASER-only scoring. |
 | `model` | `"gemini-2.5-flash"` | Same dispatch rule as `[align].model`. The OpenAI path's production default is `gpt-4.1` if you switch. |
 | `version` | `None` | Pin a specific evaluation prompt version. |
 | `max_workers` | `32` | Parallel API calls. |
@@ -79,6 +98,41 @@ LLM per-chunk scoring (accuracy / fluency / conciseness as 0/1).
 | `request_timeout_seconds` | `60` | Per-request timeout. |
 | `use_cache` | `true` | On-disk cache under `<output_dir>/_cache/evaluate/`. |
 
+## `[blaser2]`
+
+Optional reference-free BLASER 2.0 QE scoring over aligned text chunks.
+
+| Field | Default | Purpose |
+|---|---|---|
+| `enabled` | `false` | Enable text BLASER scoring. |
+| `model` | `"blaser_2_0_qe"` | Pretrained BLASER model loaded through SONAR. |
+| `batch_size` | `8` | Number of aligned text pairs embedded and scored per batch. |
+| `device` | `None` | Torch device. Omit for CPU or use `"cuda"` for GPU. |
+| `score_row` | `false` | Also score the complete row text. Chunk scoring is always performed. |
+
+Each aligned text pair is scored directly. The output contains
+`blaser2_qe` per chunk, `blaser2_qe_chunk_mean` per row, and optionally
+`blaser2_qe_row`.
+
+## `[blaser2_speech]`
+
+Optional reference-free BLASER 2.0 QE scoring over aligned source and target
+audio crops.
+
+| Field | Default | Purpose |
+|---|---|---|
+| `enabled` | `false` | Enable speech BLASER scoring after alignment. |
+| `model` | `"blaser_2_0_qe"` | Pretrained BLASER model. |
+| `batch_size` | `8` | Number of aligned audio pairs scored per outer batch. |
+| `device` | `None` | Torch device. Omit for CPU or use `"cuda"` for GPU. |
+| `sample_rate` | `16000` | Sample rate used when writing aligned audio crops. |
+| `min_segment_seconds` | `0.25` | Ignore crops shorter than this duration. |
+| `max_segment_seconds` | `30.0` | Split longer aligned segments before SONAR encoding. |
+
+The source and target timestamps produced after alignment are used to crop both
+audio streams. Outputs contain `blaser2_speech_qe` per aligned chunk and
+`blaser2_speech_qe_chunk_mean` per row.
+
 ## Overrides from the CLI
 
 `kotoba-benchmark run config.toml --override translate.url=wss://... --override translate.max_concurrency=8`
@@ -86,8 +140,6 @@ LLM per-chunk scoring (accuracy / fluency / conciseness as 0/1).
 Dotted keys target the same fields as the TOML sections. Values are coerced to int / float / bool / str / null.
 
 ## Prompt selection
-
-Prompts are vendored under `kotoba_benchmark.prompts.{align,evaluate}` as TOML. Selection rules when no `version` is pinned:
 
 1. Pick the highest-version pair-specific prompt (e.g. `en2ja-v1.7.toml`).
 2. Fall back to the highest-version pair-agnostic prompt (e.g. `v1.2.toml`).

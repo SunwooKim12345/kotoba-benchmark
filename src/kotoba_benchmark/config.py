@@ -46,6 +46,19 @@ class TranscribeConfig(BaseModel):
     max_workers: int = 32
 
 
+class TranscriptCorrectionConfig(BaseModel):
+    enabled: bool = False
+    """Run an LLM transcript-correction stage after ASR and before alignment."""
+    model: str = "gemini-2.5-flash"
+    version: str | None = None
+    """Pin a correction prompt version. When None, latest pair-specific wins."""
+    apply_to: Literal["source", "target", "both"] = "both"
+    temperature: float = 0.0
+    max_workers: int = 8
+    max_retries: int = 2
+    request_timeout_seconds: int = 120
+
+
 class AlignConfig(BaseModel):
     model: str = "gemini-2.5-flash"
     """LLM for chunk alignment. Default `gemini-*` model routes through the native
@@ -60,6 +73,8 @@ class AlignConfig(BaseModel):
 
 
 class EvaluateConfig(BaseModel):
+    enabled: bool = True
+    """Run the LLM judge for chunk-level accuracy/fluency/conciseness."""
     model: str = "gemini-2.5-flash"
     """LLM for chunk scoring. Same dispatch rule as `align.model`."""
     version: str | None = None
@@ -68,6 +83,26 @@ class EvaluateConfig(BaseModel):
     rps_limit: int = 50
     request_timeout_seconds: int = 300
     use_cache: bool = True
+
+
+class Blaser2Config(BaseModel):
+    enabled: bool = False
+    """Compute BLASER 2.0 QE scores from aligned source/target text chunks."""
+    model: str = "blaser_2_0_qe"
+    batch_size: int = 8
+    device: str | None = None
+    score_row: bool = False
+
+
+class Blaser2SpeechConfig(BaseModel):
+    enabled: bool = False
+    """Compute BLASER 2.0 QE scores from aligned source/target audio segments."""
+    model: str = "blaser_2_0_qe"
+    batch_size: int = 8
+    device: str | None = None
+    sample_rate: int = 16000
+    min_segment_seconds: float = 0.25
+    max_segment_seconds: float = 30.0
 
 
 class Config(BaseModel):
@@ -97,8 +132,13 @@ class Config(BaseModel):
     # --- stages ---
     translate: TranslateConfig = Field(default_factory=TranslateConfig)
     transcribe: TranscribeConfig = Field(default_factory=TranscribeConfig)
+    transcript_correction: TranscriptCorrectionConfig = Field(
+        default_factory=TranscriptCorrectionConfig
+    )
     align: AlignConfig = Field(default_factory=AlignConfig)
     evaluate: EvaluateConfig = Field(default_factory=EvaluateConfig)
+    blaser2: Blaser2Config = Field(default_factory=Blaser2Config)
+    blaser2_speech: Blaser2SpeechConfig = Field(default_factory=Blaser2SpeechConfig)
 
     stop_after: Literal["translate", "transcribe", "align", "score"] = "score"
     """Stop the pipeline after this stage; downstream stages are skipped. Default runs all."""

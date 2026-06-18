@@ -1,0 +1,30 @@
+wav_dir = "./upload/audio"
+source_lang = "en"
+target_lang = "ko"
+output_dir = "./out/en2ko_blaser2_text"
+
+[translate]
+backend = "kotoba-sdk"
+# url = "wss://<your-endpoint>/v1/realtime_voice"
+max_concurrency = 4
+max_retries = 3
+label = "en2ko"
+
+[transcribe]
+model = "gemini-2.5-flash"
+max_workers = 4
+
+[align]
+model = "gemini-2.5-flash"
+version = "v1.0"
+max_workers = 4
+
+[evaluate]
+enabled = false
+
+[blaser2]
+enabled = true
+model = "blaser_2_0_qe"
+batch_size = 8
+device = "cuda"
+score_row = false

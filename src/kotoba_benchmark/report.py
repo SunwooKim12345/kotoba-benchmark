@@ -77,6 +77,13 @@ def _chunk_aggregate(
     return statistics.fmean(values), len(values)
 
 
+def _dataset_mean(dataset: ds.Dataset, column: str) -> tuple[float | None, int]:
+    if column not in dataset.column_names:
+        return None, 0
+    values = [v for v in dataset[column] if _is_number(v)]
+    return (statistics.fmean(values), len(values)) if values else (None, 0)
+
+
 def _collect_summary_metrics(
     dataset: ds.Dataset, config: Config
 ) -> dict[str, Any]:
@@ -151,7 +158,7 @@ def _collect_summary_metrics(
         statistics.median(first_chunk_latencies) if first_chunk_latencies else None
     )
 
-    return {
+    metrics = {
         "rows_total": rows_total,
         "rows_with_output": rows_with_output,
         "rows_with_output_ratio": (
@@ -173,6 +180,32 @@ def _collect_summary_metrics(
         "translate_ok": ok_count,
         "translate_failed": rows_total - ok_count,
     }
+    blaser2_chunk_mean, blaser2_chunk_count = _dataset_mean(
+        dataset, "blaser2_qe_chunk_mean"
+    )
+    blaser2_row_mean, blaser2_row_count = _dataset_mean(dataset, "blaser2_qe_row")
+    if blaser2_chunk_count or blaser2_row_count:
+        metrics.update(
+            {
+                "blaser2_qe_chunk_mean": blaser2_chunk_mean,
+                "blaser2_qe_chunk_count": blaser2_chunk_count,
+                "blaser2_qe_row_mean": blaser2_row_mean,
+                "blaser2_qe_row_count": blaser2_row_count,
+            }
+        )
+    blaser2_speech_mean, blaser2_speech_count = _dataset_mean(
+        dataset, "blaser2_speech_qe_chunk_mean"
+    )
+    if blaser2_speech_count:
+        metrics.update(
+            {
+                "blaser2_speech_qe_chunk_mean": blaser2_speech_mean,
+                "blaser2_speech_qe_chunk_count": blaser2_speech_count,
+            }
+        )
+    if config.transcript_correction.enabled or _has_transcript_corrections(dataset, config):
+        metrics.update(_collect_transcript_correction_metrics(dataset, config))
+    return metrics
 
 
 def _agg_means(values: list[float | None]) -> float | None:
@@ -188,6 +221,120 @@ def _timestamp_column(dataset: ds.Dataset, lang: str) -> str | None:
     if timestamp_col in dataset.column_names:
         return timestamp_col
     return None
+
+
+def _has_transcript_corrections(dataset: ds.Dataset, config: Config) -> bool:
+    return any(
+        f"corrected_timestamps_{lang}" in dataset.column_names
+        for lang in (config.source_lang, config.target_lang)
+    )
+
+
+def _timestamp_text(item: dict | None) -> str:
+    if not isinstance(item, dict):
+        return ""
+    text = item.get("text") if "text" in item else item.get("word")
+    return text if isinstance(text, str) else ""
+
+
+def _correction_record_lookup(record_obj: dict | None) -> tuple[dict, dict]:
+    by_exact: dict[tuple[str, str], dict] = {}
+    by_index: dict[int, dict] = {}
+    if not isinstance(record_obj, dict):
+        return by_exact, by_index
+    corrections = record_obj.get("corrections")
+    if not isinstance(corrections, list):
+        return by_exact, by_index
+    for record in corrections:
+        if not isinstance(record, dict):
+            continue
+        original = record.get("original")
+        corrected = record.get("corrected")
+        if isinstance(original, str) and isinstance(corrected, str):
+            by_exact[(original, corrected)] = record
+        index = record.get("index")
+        if isinstance(index, int):
+            by_index[index] = record
+    return by_exact, by_index
+
+
+def _row_transcript_corrections(
+    *,
+    dataset: ds.Dataset,
+    index: int,
+    lang: str,
+) -> list[dict[str, Any]]:
+    original_col = f"timestamps_{lang}"
+    corrected_col = f"corrected_timestamps_{lang}"
+    records_col = f"transcript_corrections_{lang}"
+    if original_col not in dataset.column_names or corrected_col not in dataset.column_names:
+        return []
+
+    original_ts = dataset[original_col][index] or []
+    corrected_ts = dataset[corrected_col][index] or []
+    record_obj = dataset[records_col][index] if records_col in dataset.column_names else None
+    by_exact, by_index = _correction_record_lookup(record_obj)
+
+    corrections: list[dict[str, Any]] = []
+    for ts_index, (original_item, corrected_item) in enumerate(zip(original_ts, corrected_ts)):
+        original_text = _timestamp_text(original_item)
+        corrected_text = _timestamp_text(corrected_item)
+        if original_text == corrected_text:
+            continue
+
+        record = by_exact.get((original_text, corrected_text)) or by_index.get(ts_index) or {}
+        start = original_item.get("start") if isinstance(original_item, dict) else None
+        end = original_item.get("end") if isinstance(original_item, dict) else None
+        corrections.append(
+            {
+                "index": ts_index,
+                "start": float(start) if _is_number(start) else None,
+                "end": float(end) if _is_number(end) else None,
+                "original": original_text,
+                "corrected": corrected_text,
+                "reason": record.get("reason") if isinstance(record, dict) else None,
+                "confidence": (
+                    float(record["confidence"])
+                    if isinstance(record, dict) and _is_number(record.get("confidence"))
+                    else None
+                ),
+            }
+        )
+    return corrections
+
+
+def _collect_transcript_correction_metrics(dataset: ds.Dataset, config: Config) -> dict[str, Any]:
+    by_lang: dict[str, dict[str, Any]] = {}
+    total = 0
+    clips = set()
+    for lang in (config.source_lang, config.target_lang):
+        col = f"corrected_timestamps_{lang}"
+        if col not in dataset.column_names:
+            by_lang[lang] = {"changed_segments": 0, "clips_with_changes": 0}
+            continue
+        changed = 0
+        lang_clips = set()
+        ids = dataset["id"] if "id" in dataset.column_names else list(range(len(dataset)))
+        for i in range(len(dataset)):
+            row_changes = _row_transcript_corrections(
+                dataset=dataset,
+                index=i,
+                lang=lang,
+            )
+            if row_changes:
+                changed += len(row_changes)
+                lang_clips.add(str(ids[i]))
+                clips.add(str(ids[i]))
+        total += changed
+        by_lang[lang] = {
+            "changed_segments": changed,
+            "clips_with_changes": len(lang_clips),
+        }
+    return {
+        "transcript_correction_changed_segments_total": total,
+        "transcript_correction_clips_with_changes": len(clips),
+        "transcript_correction_by_lang": by_lang,
+    }
 
 
 def _audio_entries(
@@ -210,10 +357,39 @@ def _audio_entries(
     target_chunks_col = _timestamp_column(dataset, config.target_lang)
     source_chunks_all = dataset[source_chunks_col] if source_chunks_col else []
     target_chunks_all = dataset[target_chunks_col] if target_chunks_col else []
-
+    blaser2_chunk_means = (
+        dataset["blaser2_qe_chunk_mean"]
+        if "blaser2_qe_chunk_mean" in dataset.column_names
+        else [None for _ in range(len(dataset))]
+    )
+    blaser2_row_scores = (
+        dataset["blaser2_qe_row"]
+        if "blaser2_qe_row" in dataset.column_names
+        else [None for _ in range(len(dataset))]
+    )
+    blaser2_speech_chunk_means = (
+        dataset["blaser2_speech_qe_chunk_mean"]
+        if "blaser2_speech_qe_chunk_mean" in dataset.column_names
+        else [None for _ in range(len(dataset))]
+    )
     for i in range(len(dataset)):
         meta = translate_meta[i] or {}
         means = _row_score_means(rows_output[i])
+        transcript_corrections = {
+            config.source_lang: _row_transcript_corrections(
+                dataset=dataset,
+                index=i,
+                lang=config.source_lang,
+            ),
+            config.target_lang: _row_transcript_corrections(
+                dataset=dataset,
+                index=i,
+                lang=config.target_lang,
+            ),
+        }
+        transcript_correction_count = sum(
+            len(items) for items in transcript_corrections.values()
+        )
         entries.append({
             "id": str(ids[i]),
             "ok": meta.get("ok", False),
@@ -227,6 +403,11 @@ def _audio_entries(
                 source_chunks_all[i] if i < len(source_chunks_all) else None,
                 target_chunks_all[i] if i < len(target_chunks_all) else None,
             ),
+            "transcript_correction_count": transcript_correction_count,
+            "transcript_corrections": transcript_corrections,
+            "blaser2_qe_chunk_mean": blaser2_chunk_means[i],
+            "blaser2_qe_row": blaser2_row_scores[i],
+            "blaser2_speech_qe_chunk_mean": blaser2_speech_chunk_means[i],
             **means,
         })
     return entries
@@ -263,6 +444,8 @@ def _timeline_chunks(
         tgt_start = tgt.get("start")
         tgt_end = tgt.get("end")
         accuracy = out.get("accuracy")
+        blaser2_qe = out.get("blaser2_qe")
+        blaser2_speech_qe = out.get("blaser2_speech_qe")
         valid_timestamps = all(
             _is_number(v) for v in (src_start, src_end, tgt_start, tgt_end)
         )
@@ -278,25 +461,29 @@ def _timeline_chunks(
             and start_latency >= 0
             and end_latency >= 0
         )
-        chunks.append(
-            {
-                "index": idx,
-                "source": {
-                    "text": str(src.get("text") or ""),
-                    "start": float(src_start) if _is_number(src_start) else None,
-                    "end": float(src_end) if _is_number(src_end) else None,
-                },
-                "target": {
-                    "text": str(tgt.get("text") or ""),
-                    "start": float(tgt_start) if _is_number(tgt_start) else None,
-                    "end": float(tgt_end) if _is_number(tgt_end) else None,
-                },
-                "accuracy": float(accuracy) if _is_number(accuracy) else None,
-                "start_latency_s": start_latency if contributes_latency else None,
-                "end_latency_s": end_latency if contributes_latency else None,
-                "contributes_latency": contributes_latency,
-            }
-        )
+        chunk = {
+            "index": idx,
+            "source": {
+                "text": str(src.get("text") or ""),
+                "start": float(src_start) if _is_number(src_start) else None,
+                "end": float(src_end) if _is_number(src_end) else None,
+            },
+            "target": {
+                "text": str(tgt.get("text") or ""),
+                "start": float(tgt_start) if _is_number(tgt_start) else None,
+                "end": float(tgt_end) if _is_number(tgt_end) else None,
+            },
+            "start_latency_s": start_latency if contributes_latency else None,
+            "end_latency_s": end_latency if contributes_latency else None,
+            "contributes_latency": contributes_latency,
+        }
+        if _is_number(accuracy):
+            chunk["accuracy"] = float(accuracy)
+        if _is_number(blaser2_qe):
+            chunk["blaser2_qe"] = float(blaser2_qe)
+        if _is_number(blaser2_speech_qe):
+            chunk["blaser2_speech_qe"] = float(blaser2_speech_qe)
+        chunks.append(chunk)
     return chunks
 
 
@@ -309,6 +496,10 @@ def _format_optional(value: float | None, fmt: str = ".3f") -> str:
 def _build_markdown(summary: dict[str, Any]) -> str:
     run = summary["run"]
     m = summary["metrics"]
+    entries = summary.get("audio_entries", [])
+
+    def _md_cell(value: Any) -> str:
+        return str(value if value is not None else "").replace("\n", " ").replace("|", "\\|")
 
     lines = []
     lines.append(f"# {run['tag']}\n")
@@ -318,8 +509,33 @@ def _build_markdown(summary: dict[str, Any]) -> str:
     if run.get("translate_url"):
         lines.append(f"- url: `{run['translate_url']}`")
     lines.append(f"- transcribe model: `{run['transcribe_model']}`")
+    lines.append(f"- transcript correction: `{run.get('transcript_correction_enabled', False)}`")
+    if run.get("transcript_correction_enabled"):
+        lines.append(
+            f"- correction model: `{run['transcript_correction_model']}` "
+            f"@ `{run['transcript_correction_prompt']}`"
+        )
     lines.append(f"- align model: `{run['align_model']}` @ `{run['align_prompt']}`")
-    lines.append(f"- evaluate model: `{run['evaluate_model']}` @ `{run['evaluate_prompt']}`")
+    lines.append(
+        f"- evaluate: `{run.get('evaluate_enabled', True)}` "
+        f"model `{run['evaluate_model']}` @ `{run['evaluate_prompt']}`"
+    )
+    lines.append(
+        f"- BLASER 2.0 QE: `{run.get('blaser2_enabled', False)}`"
+        + (
+            f" model `{run.get('blaser2_model')}`"
+            if run.get("blaser2_enabled")
+            else ""
+        )
+    )
+    lines.append(
+        f"- BLASER 2.0 speech QE: `{run.get('blaser2_speech_enabled', False)}`"
+        + (
+            f" model `{run.get('blaser2_speech_model')}`"
+            if run.get("blaser2_speech_enabled")
+            else ""
+        )
+    )
     lines.append("")
 
     lines.append("## Coverage\n")
@@ -331,38 +547,155 @@ def _build_markdown(summary: dict[str, Any]) -> str:
     )
     if m["unk_chunks_total"]:
         lines.append(f"- unk chunks: {m['unk_chunks_total']}")
-    lines.append("")
-
-    lines.append("## Chunk-level scores\n")
-    lines.append("| mode | accuracy | fluency | conciseness | n |")
-    lines.append("|---|---|---|---|---|")
-    for mode in m["chunk_summary_modes"]:
-        scores = mode["metrics"]
-        n = scores["accuracy"]["count"]
+    if run.get("transcript_correction_enabled"):
         lines.append(
-            f"| {mode['label']} | "
-            f"{_format_optional(scores['accuracy']['mean'])} | "
-            f"{_format_optional(scores['fluency']['mean'])} | "
-            f"{_format_optional(scores['conciseness']['mean'])} | {n} |"
+            "- transcript corrections: "
+            f"{m.get('transcript_correction_changed_segments_total', 0)} changed segments "
+            f"across {m.get('transcript_correction_clips_with_changes', 0)} clips"
         )
     lines.append("")
 
-    lines.append("## Row-level means\n")
-    lines.append(f"- accuracy: {_format_optional(m['row_accuracy_mean'])}")
-    lines.append(f"- fluency: {_format_optional(m['row_fluency_mean'])}")
-    lines.append(f"- conciseness: {_format_optional(m['row_conciseness_mean'])}")
-    lines.append("")
+    scored_modes = [
+        mode
+        for mode in m["chunk_summary_modes"]
+        if mode["metrics"]["accuracy"]["count"]
+    ]
+    if scored_modes:
+        lines.append("## Chunk-level scores\n")
+        lines.append("| mode | accuracy | fluency | conciseness | n |")
+        lines.append("|---|---|---|---|---|")
+        for mode in scored_modes:
+            scores = mode["metrics"]
+            n = scores["accuracy"]["count"]
+            lines.append(
+                f"| {mode['label']} | "
+                f"{_format_optional(scores['accuracy']['mean'])} | "
+                f"{_format_optional(scores['fluency']['mean'])} | "
+                f"{_format_optional(scores['conciseness']['mean'])} | {n} |"
+            )
+        lines.append("")
 
-    lines.append("## Latency\n")
-    lines.append(
-        f"- median chunk start-latency (accuracy==1): "
-        f"{_format_optional(m['median_latency_chunk'])} s"
-    )
-    lines.append(
-        f"- median first-chunk latency (translate): "
-        f"{_format_optional(m['median_first_chunk_latency_translate'])} s"
-    )
-    lines.append("")
+    row_lines: list[str] = []
+    if m.get("row_accuracy_mean") is not None:
+        row_lines.append(f"- accuracy: {_format_optional(m['row_accuracy_mean'])}")
+    if m.get("row_fluency_mean") is not None:
+        row_lines.append(f"- fluency: {_format_optional(m['row_fluency_mean'])}")
+    if m.get("row_conciseness_mean") is not None:
+        row_lines.append(f"- conciseness: {_format_optional(m['row_conciseness_mean'])}")
+    if m.get("blaser2_qe_chunk_count") or m.get("blaser2_qe_row_count"):
+        row_lines.append(
+            f"- BLASER 2.0 QE chunk mean: "
+            f"{_format_optional(m.get('blaser2_qe_chunk_mean'))} "
+            f"(n={m.get('blaser2_qe_chunk_count', 0)})"
+        )
+        if m.get("blaser2_qe_row_count"):
+            row_lines.append(
+                f"- BLASER 2.0 QE row mean: "
+                f"{_format_optional(m.get('blaser2_qe_row_mean'))} "
+                f"(n={m.get('blaser2_qe_row_count', 0)})"
+            )
+    if m.get("blaser2_speech_qe_chunk_count"):
+        row_lines.append(
+            f"- BLASER 2.0 speech QE chunk mean: "
+            f"{_format_optional(m.get('blaser2_speech_qe_chunk_mean'))} "
+            f"(n={m.get('blaser2_speech_qe_chunk_count', 0)})"
+        )
+    if row_lines:
+        lines.append("## Row-level means\n")
+        lines.extend(row_lines)
+        lines.append("")
+
+    if m.get("blaser2_qe_chunk_count"):
+        lines.append("## BLASER 2.0 QE by clip\n")
+        lines.append("| clip | chunk mean | scored chunks | lowest chunk | lowest score |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for entry in entries:
+            blaser_chunks = [
+                chunk
+                for chunk in (entry.get("timeline_chunks") or [])
+                if _is_number(chunk.get("blaser2_qe"))
+            ]
+            if not blaser_chunks:
+                continue
+            lowest = min(blaser_chunks, key=lambda chunk: chunk["blaser2_qe"])
+            lines.append(
+                f"| {_md_cell(entry.get('id'))} | "
+                f"{_format_optional(entry.get('blaser2_qe_chunk_mean'))} | "
+                f"{len(blaser_chunks)} | "
+                f"{lowest.get('index')} | "
+                f"{_format_optional(lowest.get('blaser2_qe'))} |"
+            )
+        lines.append("")
+
+    if m.get("blaser2_speech_qe_chunk_count"):
+        lines.append("## BLASER 2.0 speech QE by clip\n")
+        lines.append("| clip | chunk mean | scored chunks | lowest chunk | lowest score |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for entry in entries:
+            speech_chunks = [
+                chunk
+                for chunk in (entry.get("timeline_chunks") or [])
+                if _is_number(chunk.get("blaser2_speech_qe"))
+            ]
+            if not speech_chunks:
+                continue
+            lowest = min(speech_chunks, key=lambda chunk: chunk["blaser2_speech_qe"])
+            lines.append(
+                f"| {_md_cell(entry.get('id'))} | "
+                f"{_format_optional(entry.get('blaser2_speech_qe_chunk_mean'))} | "
+                f"{len(speech_chunks)} | "
+                f"{lowest.get('index')} | "
+                f"{_format_optional(lowest.get('blaser2_speech_qe'))} |"
+            )
+        lines.append("")
+
+    latency_lines: list[str] = []
+    if m.get("median_latency_chunk") is not None:
+        latency_label = (
+            "median chunk start-latency (accuracy==1)"
+            if run.get("evaluate_enabled", True)
+            else "median chunk start-latency"
+        )
+        latency_lines.append(
+            f"- {latency_label}: "
+            f"{_format_optional(m['median_latency_chunk'])} s"
+        )
+    if m.get("median_first_chunk_latency_translate") is not None:
+        latency_lines.append(
+            f"- median first-chunk latency (translate): "
+            f"{_format_optional(m['median_first_chunk_latency_translate'])} s"
+        )
+    if latency_lines:
+        lines.append("## Latency\n")
+        lines.extend(latency_lines)
+        lines.append("")
+
+    if run.get("transcript_correction_enabled"):
+        lines.append("## Transcript corrections\n")
+        lines.append("| clip | lang | index | time | original | corrected | confidence | reason |")
+        lines.append("|---|---|---:|---|---|---|---:|---|")
+        for entry in entries:
+            corrections_by_lang = entry.get("transcript_corrections") or {}
+            for lang, corrections in corrections_by_lang.items():
+                if not isinstance(corrections, list):
+                    continue
+                for corr in corrections:
+                    start = corr.get("start")
+                    end = corr.get("end")
+                    time = (
+                        f"{start:.3f}-{end:.3f}s"
+                        if _is_number(start) and _is_number(end)
+                        else ""
+                    )
+                    lines.append(
+                        f"| {_md_cell(entry.get('id'))} | {_md_cell(lang)} | "
+                        f"{corr.get('index')} | {_md_cell(time)} | "
+                        f"{_md_cell(corr.get('original'))} | "
+                        f"{_md_cell(corr.get('corrected'))} | "
+                        f"{_format_optional(corr.get('confidence'))} | "
+                        f"{_md_cell(corr.get('reason'))} |"
+                    )
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -678,6 +1011,36 @@ def _build_html(summary: dict[str, Any], output_path: Path) -> str:
             latency_labels += f", +{len(included) - 8} more"
         if not latency_labels:
             latency_labels = "no chunks contributed to median_latency_chunk"
+        blaser_chunks = [
+            chunk for chunk in chunks
+            if isinstance(chunk, dict) and _is_number(chunk.get("blaser2_qe"))
+        ]
+        blaser_labels = ""
+        if blaser_chunks:
+            blaser_mean = statistics.fmean(float(chunk["blaser2_qe"]) for chunk in blaser_chunks)
+            lowest = min(blaser_chunks, key=lambda chunk: float(chunk["blaser2_qe"]))
+            blaser_labels = (
+                f"BLASER mean={blaser_mean:.3f}, "
+                f"lowest #{lowest['index']}={float(lowest['blaser2_qe']):.3f}"
+            )
+        speech_chunks = [
+            chunk for chunk in chunks
+            if isinstance(chunk, dict) and _is_number(chunk.get("blaser2_speech_qe"))
+        ]
+        speech_blaser_labels = ""
+        if speech_chunks:
+            speech_mean = statistics.fmean(
+                float(chunk["blaser2_speech_qe"]) for chunk in speech_chunks
+            )
+            speech_lowest = min(
+                speech_chunks,
+                key=lambda chunk: float(chunk["blaser2_speech_qe"]),
+            )
+            speech_blaser_labels = (
+                f"speech BLASER mean={speech_mean:.3f}, "
+                f"lowest #{speech_lowest['index']}="
+                f"{float(speech_lowest['blaser2_speech_qe']):.3f}"
+            )
         return f"""
 <div class="timeline-wrap">
   <div class="timeline-scroll">
@@ -713,28 +1076,195 @@ def _build_html(summary: dict[str, Any], output_path: Path) -> str:
     <span><i class="swatch target"></i>target chunks</span>
     <span><i class="swatch latency"></i>latency for successful aligned pairs</span>
     <span class="timeline-values">{html.escape(latency_labels)}</span>
+    {'<span class="timeline-values">' + html.escape(blaser_labels) + '</span>' if blaser_labels else ''}
+    {'<span class="timeline-values">' + html.escape(speech_blaser_labels) + '</span>' if speech_blaser_labels else ''}
   </div>
 </div>
 """
 
+    def _correction_details(e: dict[str, Any]) -> str:
+        count = e.get("transcript_correction_count") or 0
+        if not count:
+            return '<span class="muted">0</span>'
+
+        rows = []
+        corrections_by_lang = e.get("transcript_corrections") or {}
+        for lang, corrections in corrections_by_lang.items():
+            if not isinstance(corrections, list):
+                continue
+            for corr in corrections:
+                start = corr.get("start")
+                end = corr.get("end")
+                time = (
+                    f"{start:.3f}-{end:.3f}s"
+                    if _is_number(start) and _is_number(end)
+                    else ""
+                )
+                rows.append(
+                    "<tr>"
+                    f"<td>{html.escape(str(lang))}</td>"
+                    f"<td>{html.escape(str(corr.get('index')))}</td>"
+                    f"<td>{html.escape(time)}</td>"
+                    f"<td>{html.escape(str(corr.get('original') or ''))}</td>"
+                    f"<td>{html.escape(str(corr.get('corrected') or ''))}</td>"
+                    f"<td>{_format_optional(corr.get('confidence'))}</td>"
+                    f"<td>{html.escape(str(corr.get('reason') or ''))}</td>"
+                    "</tr>"
+                )
+
+        table = (
+            '<table class="correction-table">'
+            "<thead><tr><th>lang</th><th>idx</th><th>time</th><th>before</th>"
+            "<th>after</th><th>conf</th><th>reason</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+        )
+        return (
+            f'<details class="correction-details">'
+            f"<summary>{count} changes</summary>{table}</details>"
+        )
+
+    show_accuracy = any(e.get("row_accuracy_mean") is not None for e in entries)
+    show_fluency = any(e.get("row_fluency_mean") is not None for e in entries)
+    show_conciseness = any(e.get("row_conciseness_mean") is not None for e in entries)
+    show_blaser_chunk = any(e.get("blaser2_qe_chunk_mean") is not None for e in entries)
+    show_blaser_row = any(e.get("blaser2_qe_row") is not None for e in entries)
+    show_speech_blaser_chunk = any(
+        e.get("blaser2_speech_qe_chunk_mean") is not None for e in entries
+    )
+
     def _entry_row(e):
         url = _href(e["output_audio_path"])
         audio_html = (
-            f'<audio controls preload="none" src="{url}"></audio>' if url else "—"
+            f'<audio controls preload="none" src="{url}"></audio>' if url else ""
         )
-        return (
-            f"<tr><td>{html.escape(e['id'])}</td>"
-            f"<td>{audio_html}</td>"
-            f"<td>{html.escape((e['translation_text'] or '')[:120])}</td>"
-            f"<td>{_format_optional(e.get('row_accuracy_mean'))}</td>"
-            f"<td>{_format_optional(e.get('row_fluency_mean'))}</td>"
-            f"<td>{_format_optional(e.get('row_conciseness_mean'))}</td>"
-            f"<td>{_format_optional(e.get('first_chunk_latency_s'))}</td>"
-            f"<td>{_timeline(e)}</td></tr>"
+        cells = [
+            f"<td>{html.escape(e['id'])}</td>",
+            f"<td>{audio_html}</td>",
+            f"<td>{html.escape((e['translation_text'] or '')[:120])}</td>",
+            f"<td>{_correction_details(e)}</td>",
+        ]
+        if show_accuracy:
+            cells.append(f"<td>{_format_optional(e.get('row_accuracy_mean'))}</td>")
+        if show_fluency:
+            cells.append(f"<td>{_format_optional(e.get('row_fluency_mean'))}</td>")
+        if show_conciseness:
+            cells.append(f"<td>{_format_optional(e.get('row_conciseness_mean'))}</td>")
+        if show_blaser_chunk:
+            cells.append(f"<td>{_format_optional(e.get('blaser2_qe_chunk_mean'))}</td>")
+        if show_blaser_row:
+            cells.append(f"<td>{_format_optional(e.get('blaser2_qe_row'))}</td>")
+        if show_speech_blaser_chunk:
+            cells.append(
+                f"<td>{_format_optional(e.get('blaser2_speech_qe_chunk_mean'))}</td>"
+            )
+        cells.extend(
+            [
+                f"<td>{_format_optional(e.get('first_chunk_latency_s'))}</td>",
+                f"<td>{_timeline(e)}</td>",
+            ]
         )
+        return f"<tr>{''.join(cells)}</tr>"
 
-    chunk_rows = "\n".join(_row(mode) for mode in m["chunk_summary_modes"])
+    scored_modes = [
+        mode
+        for mode in m["chunk_summary_modes"]
+        if mode["metrics"]["accuracy"]["count"]
+    ]
+    chunk_rows = "\n".join(_row(mode) for mode in scored_modes)
+    chunk_section = ""
+    if scored_modes:
+        chunk_section = f"""
+<h2>Chunk-level scores</h2>
+<table>
+<thead><tr><th>mode</th><th>accuracy</th><th>fluency</th><th>conciseness</th><th>n</th></tr></thead>
+<tbody>
+{chunk_rows}
+</tbody>
+</table>
+"""
+
+    row_level_rows: list[str] = []
+    if m.get("row_accuracy_mean") is not None:
+        row_level_rows.append(
+            f"<tr><td>accuracy</td><td>{_format_optional(m['row_accuracy_mean'])}</td></tr>"
+        )
+    if m.get("row_fluency_mean") is not None:
+        row_level_rows.append(
+            f"<tr><td>fluency</td><td>{_format_optional(m['row_fluency_mean'])}</td></tr>"
+        )
+    if m.get("row_conciseness_mean") is not None:
+        row_level_rows.append(
+            f"<tr><td>conciseness</td><td>{_format_optional(m['row_conciseness_mean'])}</td></tr>"
+        )
+    if m.get("blaser2_qe_chunk_count"):
+        row_level_rows.append(
+            "<tr><td>BLASER 2.0 QE chunk mean</td>"
+            f"<td>{_format_optional(m.get('blaser2_qe_chunk_mean'))} "
+            f"(n={m.get('blaser2_qe_chunk_count', 0)})</td></tr>"
+        )
+    if m.get("blaser2_qe_row_count"):
+        row_level_rows.append(
+            "<tr><td>BLASER 2.0 QE row mean</td>"
+            f"<td>{_format_optional(m.get('blaser2_qe_row_mean'))} "
+            f"(n={m.get('blaser2_qe_row_count', 0)})</td></tr>"
+        )
+    if m.get("blaser2_speech_qe_chunk_count"):
+        row_level_rows.append(
+            "<tr><td>BLASER 2.0 speech QE chunk mean</td>"
+            f"<td>{_format_optional(m.get('blaser2_speech_qe_chunk_mean'))} "
+            f"(n={m.get('blaser2_speech_qe_chunk_count', 0)})</td></tr>"
+        )
+    if m.get("median_latency_chunk") is not None:
+        latency_label = (
+            "median chunk start-latency (acc==1, s)"
+            if run.get("evaluate_enabled", True)
+            else "median chunk start-latency (s)"
+        )
+        row_level_rows.append(
+            f"<tr><td>{latency_label}</td>"
+            f"<td>{_format_optional(m['median_latency_chunk'])}</td></tr>"
+        )
+    if m.get("median_first_chunk_latency_translate") is not None:
+        row_level_rows.append(
+            "<tr><td>median first-chunk latency translate (s)</td>"
+            f"<td>{_format_optional(m['median_first_chunk_latency_translate'])}</td></tr>"
+        )
+    row_level_section = ""
+    if row_level_rows:
+        row_level_section = f"""
+<h2>Row-level means</h2>
+<table>
+<thead><tr><th>metric</th><th>value</th></tr></thead>
+<tbody>
+{''.join(row_level_rows)}
+</tbody>
+</table>
+"""
+
+    entry_headers = ["id", "output audio", "translation", "corrections"]
+    if show_accuracy:
+        entry_headers.append("acc")
+    if show_fluency:
+        entry_headers.append("flu")
+    if show_conciseness:
+        entry_headers.append("con")
+    if show_blaser_chunk:
+        entry_headers.append("BLASER chunk")
+    if show_blaser_row:
+        entry_headers.append("BLASER row")
+    if show_speech_blaser_chunk:
+        entry_headers.append("speech BLASER")
+    entry_headers.extend(["1st-chunk lat (s)", "latency timeline"])
+    entry_header_html = "".join(f"<th>{html.escape(label)}</th>" for label in entry_headers)
     entry_rows = "\n".join(_entry_row(e) for e in entries)
+    correction_html = ""
+    if run.get("transcript_correction_enabled"):
+        correction_html = (
+            "<div>correction: "
+            f"<code>{html.escape(str(run.get('transcript_correction_model')))}</code> "
+            f"@ <code>{html.escape(str(run.get('transcript_correction_prompt')))}</code>"
+            "</div>"
+        )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -766,6 +1296,10 @@ def _build_html(summary: dict[str, Any], output_path: Path) -> str:
   .swatch.latency {{ background: #d62728; }}
   .timeline-values {{ color: #24292f; }}
   .timeline-empty {{ color: #6e7781; font-size: 12px; }}
+  .muted {{ color: #6e7781; }}
+  .correction-details summary {{ cursor: pointer; color: #0969da; font-weight: 600; }}
+  .correction-table {{ font-size: 12px; margin: .5em 0 0; min-width: 900px; }}
+  .correction-table th, .correction-table td {{ padding: .35em .45em; }}
 </style>
 </head>
 <body>
@@ -776,8 +1310,12 @@ def _build_html(summary: dict[str, Any], output_path: Path) -> str:
   <div>translate backend: <code>{html.escape(run['translate_backend'])}</code></div>
   {'<div>url: <code>' + html.escape(run.get('translate_url') or '') + '</code></div>' if run.get('translate_url') else ''}
   <div>transcribe: <code>{html.escape(run['transcribe_model'])}</code></div>
+  <div>transcript correction: <code>{html.escape(str(run.get('transcript_correction_enabled', False)))}</code></div>
+  {correction_html}
   <div>align: <code>{html.escape(run['align_model'])}</code> @ <code>{html.escape(run['align_prompt'])}</code></div>
-  <div>evaluate: <code>{html.escape(run['evaluate_model'])}</code> @ <code>{html.escape(run['evaluate_prompt'])}</code></div>
+  <div>evaluate: <code>{html.escape(str(run.get('evaluate_enabled', True)))}</code> <code>{html.escape(run['evaluate_model'])}</code> @ <code>{html.escape(run['evaluate_prompt'])}</code></div>
+  <div>BLASER 2.0 QE: <code>{html.escape(str(run.get('blaser2_enabled', False)))}</code>{' model <code>' + html.escape(str(run.get('blaser2_model'))) + '</code>' if run.get('blaser2_enabled') else ''}</div>
+  <div>BLASER 2.0 speech QE: <code>{html.escape(str(run.get('blaser2_speech_enabled', False)))}</code>{' model <code>' + html.escape(str(run.get('blaser2_speech_model'))) + '</code>' if run.get('blaser2_speech_enabled') else ''}</div>
 </div>
 
 <h2>Coverage</h2>
@@ -785,31 +1323,15 @@ def _build_html(summary: dict[str, Any], output_path: Path) -> str:
   rows scored: <b>{m['rows_with_output']}</b> / {m['rows_total']} &middot;
   translate ok: <b>{m['translate_ok']}</b> ({m['translate_failed']} failed) &middot;
   non-empty chunks: <b>{m['output_chunks_total']}</b> / {m['expected_chunks_total']} (empty {_format_optional(m['empty_chunk_ratio'], '.1%')})
+  {' &middot; transcript corrections: <b>' + str(m.get('transcript_correction_changed_segments_total', 0)) + '</b> changed segments across ' + str(m.get('transcript_correction_clips_with_changes', 0)) + ' clips' if run.get('transcript_correction_enabled') else ''}
 </p>
 
-<h2>Chunk-level scores</h2>
-<table>
-<thead><tr><th>mode</th><th>accuracy</th><th>fluency</th><th>conciseness</th><th>n</th></tr></thead>
-<tbody>
-{chunk_rows}
-</tbody>
-</table>
-
-<h2>Row-level means</h2>
-<table>
-<thead><tr><th>metric</th><th>value</th></tr></thead>
-<tbody>
-<tr><td>accuracy</td><td>{_format_optional(m['row_accuracy_mean'])}</td></tr>
-<tr><td>fluency</td><td>{_format_optional(m['row_fluency_mean'])}</td></tr>
-<tr><td>conciseness</td><td>{_format_optional(m['row_conciseness_mean'])}</td></tr>
-<tr><td>median chunk start-latency (acc==1, s)</td><td>{_format_optional(m['median_latency_chunk'])}</td></tr>
-<tr><td>median first-chunk latency translate (s)</td><td>{_format_optional(m['median_first_chunk_latency_translate'])}</td></tr>
-</tbody>
-</table>
+{chunk_section}
+{row_level_section}
 
 <h2>Per-clip results</h2>
 <table>
-<thead><tr><th>id</th><th>output audio</th><th>translation</th><th>acc</th><th>flu</th><th>con</th><th>1st-chunk lat (s)</th><th>latency timeline</th></tr></thead>
+<thead><tr>{entry_header_html}</tr></thead>
 <tbody>
 {entry_rows}
 </tbody>
@@ -824,6 +1346,15 @@ def build_summary(
 ) -> dict[str, Any]:
     align_prompt = find_prompt_label("align", config)
     evaluate_prompt = find_prompt_label("evaluate", config)
+    transcript_correction_enabled = (
+        config.transcript_correction.enabled
+        or _has_transcript_corrections(dataset, config)
+    )
+    correction_prompt = (
+        find_prompt_label("correct", config)
+        if transcript_correction_enabled
+        else None
+    )
     return {
         "run": {
             "tag": config.dataset_tag(),
@@ -833,10 +1364,26 @@ def build_summary(
             "translate_backend": config.translate.backend,
             "translate_url": config.translate.url,
             "transcribe_model": config.transcribe.model,
+            "transcript_correction_enabled": transcript_correction_enabled,
+            "transcript_correction_model": (
+                config.transcript_correction.model
+                if transcript_correction_enabled
+                else None
+            ),
+            "transcript_correction_prompt": correction_prompt,
             "align_model": config.align.model,
             "align_prompt": align_prompt,
+            "evaluate_enabled": config.evaluate.enabled,
             "evaluate_model": config.evaluate.model,
             "evaluate_prompt": evaluate_prompt,
+            "blaser2_enabled": config.blaser2.enabled,
+            "blaser2_model": config.blaser2.model if config.blaser2.enabled else None,
+            "blaser2_speech_enabled": config.blaser2_speech.enabled,
+            "blaser2_speech_model": (
+                config.blaser2_speech.model
+                if config.blaser2_speech.enabled
+                else None
+            ),
         },
         "metrics": _collect_summary_metrics(dataset, config),
         "audio_entries": _audio_entries(dataset, config, output_dir),
@@ -845,7 +1392,12 @@ def build_summary(
 
 def find_prompt_label(kind: str, config: Config) -> str:
     from kotoba_benchmark._prompts import find_prompt
-    cfg_section = config.align if kind == "align" else config.evaluate
+    if kind == "align":
+        cfg_section = config.align
+    elif kind == "correct":
+        cfg_section = config.transcript_correction
+    else:
+        cfg_section = config.evaluate
     try:
         return find_prompt(
             kind,

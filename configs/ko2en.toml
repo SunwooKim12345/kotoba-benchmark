@@ -1,0 +1,30 @@
+# Smoke test: en→ja against a Kotoba staging endpoint.
+# Uses the bundled English clip (examples/audio/en/example.mp3) — quickest path from `pip install` to a result.
+
+wav_dir = "./korean_audio"
+source_lang = "ko"
+target_lang = "en"
+output_dir = "./out/ko2en"
+
+[translate]
+backend = "kotoba-sdk"
+# URL is optional; if omitted, kotoba-sdk reads KOTOBA_S2ST_<SRC>_<TGT>_URL.
+# url = "wss://<your-endpoint>/v1/realtime_voice"
+max_concurrency = 4
+max_retries = 3
+label = "en2ko"
+# Backend-specific kwargs pass through (TranslateConfig is extra="allow").
+# `delay` is kotoba-sdk only — forwarded to AsyncKotobaClient.s2st.stream(delay=...).
+# delay = 10
+
+[transcribe]
+model = "gemini-2.5-flash"
+max_workers = 4
+
+[align]
+model = "gemini-2.5-flash"
+max_workers = 4
+
+[evaluate]
+model = "gemini-2.5-flash"
+max_workers = 4
